@@ -5,6 +5,7 @@ from flask import Blueprint, request, Response, jsonify
 from bson.json_util import dumps
 
 from backend.database import db
+from bson import ObjectId
 
 
 produits_bp = Blueprint("produits", __name__)
@@ -114,5 +115,32 @@ def get_produits():
 
     return Response(
         dumps(resultat),
+        mimetype="application/json"
+    )
+
+@produits_bp.route("/api/produits/<string:produit_id>", methods=["GET"])
+def get_produit(produit_id):
+
+    # Vérifier que l'identifiant est un ObjectId valide
+    if not ObjectId.is_valid(produit_id):
+        return jsonify({
+            "erreur": "Identifiant de produit invalide"
+        }), 400
+
+    # Rechercher le produit dans MongoDB
+    produit = db["produits"].find_one({
+        "_id": ObjectId(produit_id),
+        "actif": True
+    })
+
+    # Vérifier si le produit existe
+    if produit is None:
+        return jsonify({
+            "erreur": "Produit introuvable"
+        }), 404
+
+    # Retourner le produit
+    return Response(
+        dumps(produit),
         mimetype="application/json"
     )

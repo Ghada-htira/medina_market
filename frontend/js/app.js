@@ -58,6 +58,29 @@ function displayProducts(products) {
     products.forEach(product => {
         const card = document.createElement("article");
         card.className = "product-card";
+        card.tabIndex = 0;
+        card.setAttribute("role", "link");
+        card.setAttribute("aria-label", `Voir le produit ${product.nom}`);
+
+        const produitId = product._id?.$oid || product._id;
+
+        card.addEventListener("click", () => {
+            if (produitId) {
+                window.location.href =
+                    `produit.html?id=${encodeURIComponent(produitId)}`;
+            }
+        });
+
+        card.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+
+                if (produitId) {
+                    window.location.href =
+                        `produit.html?id=${encodeURIComponent(produitId)}`;
+                }
+            }
+        });
 
         const image = document.createElement("img");
         image.className = "product-image";
