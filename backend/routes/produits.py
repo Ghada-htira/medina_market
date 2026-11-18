@@ -1,146 +1,303 @@
 
-import re
+import math
 
 from flask import Blueprint, request, Response, jsonify
+from bson import ObjectId
 from bson.json_util import dumps
+from pymongo.errors import PyMongoError
 
 from backend.database import db
-from bson import ObjectId
 
 
 produits_bp = Blueprint("produits", __name__)
 
 
+def get_parametre(nom, valeur_defaut=""):
+    """
+    Récupère un paramètre GET simple.
+    Refuse les paramètres répétés pour éviter les valeurs ambiguës.
+    """
+    valeurs = request.args.getlist(nom)
+
+    if len(valeurs) > 1:
+        raise ValueError(f"Paramètre répété : {nom}")
+
+    return valeurs[0].strip() if valeurs else valeur_defaut
+
+
 @produits_bp.route("/api/produits", methods=["GET"])
 def get_produits():
 
-    # 1. Récupération des paramètres
-    recherche = request.args.get("recherche", "").strip()
-    categorie = request.args.get("categorie", "").strip()
-    tri = request.args.get("tri", "recent")
+    try:
+        # =================================================
+        # 1. RÉCUPÉRATION DES PARAMÈTRES
+        # =================================================
 
-    prix_min = request.args.get("prix_min", type=float)
-    prix_max = request.args.get("prix_max", type=float)
+        recherche = get_parametre("recherche")
+        categorie = get_parametre("categorie")
+        tag = get_parametre("tag")
+        tri = get_parametre("tri", "recent")
+        en_stock = get_parametre("en_stock").lower()
 
-    page = request.args.get("page", default=1, type=int)
-    limite = request.args.get("limite", default=12, type=int)
+        # =================================================
+        # 2. VALIDATION DES PARAMÈTRES NUMÉRIQUES
+        # =================================================
 
-    # 2. Validation des paramètres
-    if page < 1:
-        return jsonify({"erreur": "La page doit être supérieure à 0"}), 400
+        page = int(get_parametre("page", "1"))
+        limite = int(get_parametre("limite", "12"))
 
-    if limite < 1:
-        return jsonify({"erreur": "La limite doit être supérieure à 0"}), 400
+        prix_min = (
+            float(get_parametre("prix_min"))
+            if "prix_min" in request.args else None
+        )
 
-    limite = min(limite, 100)
+        prix_max = (
+            float(get_parametre("prix_max"))
+            if "prix_max" in request.args else None
+        )
 
-    if prix_min is not None and prix_min < 0:
-        return jsonify({"erreur": "Le prix minimum ne peut pas être négatif"}), 400
+        if page < 1 or page > 100000:
+            return jsonify({
+                "erreur": "Numéro de page invalide"
+            }), 400
 
-    if prix_max is not None and prix_max < 0:
-        return jsonify({"erreur": "Le prix maximum ne peut pas être négatif"}), 400
+        if limite < 1:
+            return jsonify({
+                "erreur": "La limite doit être supérieure à 0"
+            }), 400
 
-    if prix_min is not None and prix_max is not None:
-        if prix_min > prix_max:
-            return jsonify({"erreur": "Le prix minimum dépasse le prix maximum"}), 400
+        limite = min(limite, 100)
 
-    # 3. Construction des filtres MongoDB
-    filtres = {
-        "actif": True
-    }
+        if prix_min is not None and (
+            not math.isfinite(prix_min) or prix_min < 0
+        ):
+            return jsonify({
+                "erreur": "Prix minimum invalide"
+            }), 400
 
-    # Recherche par nom, description, SKU ou tags
-    if recherche:
-        terme = re.escape(recherche)
+        if prix_max is not None and (
+            not math.isfinite(prix_max) or prix_max < 0
+        ):
+            return jsonify({
+                "erreur": "Prix maximum invalide"
+            }), 400
 
-        filtres["$or"] = [
-            {"nom": {"$regex": terme, "$options": "i"}},
-            {"description": {"$regex": terme, "$options": "i"}},
-            {"sku": {"$regex": terme, "$options": "i"}},
-            {"tags": {"$regex": terme, "$options": "i"}}
-        ]
+        if (
+            prix_min is not None
+            and prix_max is not None
+            and prix_min > prix_max
+        ):
+            return jsonify({
+                "erreur": "Le prix minimum dépasse le prix maximum"
+            }), 400
 
-    # Filtre par catégorie
-    if categorie:
-        filtres["categorie"] = categorie
+        if en_stock not in ("", "true", "false"):
+            return jsonify({
+                "erreur": "Valeur en_stock invalide"
+            }), 400
 
-    # Filtre par intervalle de prix
-    if prix_min is not None or prix_max is not None:
+        # =================================================
+        # 3. VALIDATION DES CHAÎNES
+        # =================================================
 
-        filtres["prix"] = {}
+        if len(recherche) > 100:
+            return jsonify({
+                "erreur": "Recherche trop longue (100 caractères maximum)"
+            }), 400
 
-        if prix_min is not None:
-            filtres["prix"]["$gte"] = prix_min
+        if len(categorie) > 100 or len(tag) > 100:
+            return jsonify({
+                "erreur": "Catégorie ou tag trop long"
+            }), 400
 
-        if prix_max is not None:
-            filtres["prix"]["$lte"] = prix_max
+        # =================================================
+        # 4. VALIDATION DU TRI
+        # =================================================
 
-    # 4. Tri des produits
-    tris = {
-        "prix_croissant": ("prix", 1),
-        "prix_decroissant": ("prix", -1),
-        "nom": ("nom", 1),
-        "recent": ("date_ajout", -1)
-    }
+        tris = {
+            "prix_croissant": ("prix", 1),
+            "prix_decroissant": ("prix", -1),
+            "nom": ("nom", 1),
+            "recent": ("date_ajout", -1)
+        }
 
-    champ_tri, ordre = tris.get(
-        tri,
-        ("date_ajout", -1)
-    )
+        if tri not in tris:
+            return jsonify({
+                "erreur": "Critère de tri invalide"
+            }), 400
 
-    # 5. Pagination
-    debut = (page - 1) * limite
+        champ_tri, ordre = tris[tri]
 
-    collection = db["produits"]
+        # =================================================
+        # 5. CONSTRUCTION DES FILTRES MONGODB
+        # =================================================
 
-    # Nombre total de produits correspondant aux filtres
-    total = collection.count_documents(filtres)
+        filtres = {
+            "actif": True
+        }
 
-    # Récupération des produits
-    produits = list(
-        collection.find(filtres)
-        .sort(champ_tri, ordre)
-        .skip(debut)
-        .limit(limite)
-    )
+        if recherche:
+            filtres["$text"] = {
+                "$search": recherche
+            }
 
-    # 6. Préparation de la réponse
-    resultat = {
-        "produits": produits,
-        "total": total,
-        "page": page,
-        "limite": limite,
-        "pages": (total + limite - 1) // limite
-    }
+        if categorie:
+            filtres["categorie"] = categorie
 
-    return Response(
-        dumps(resultat),
-        mimetype="application/json"
-    )
+        if tag:
+            filtres["tags"] = tag
+
+        if prix_min is not None or prix_max is not None:
+
+            filtres["prix"] = {}
+
+            if prix_min is not None:
+                filtres["prix"]["$gte"] = prix_min
+
+            if prix_max is not None:
+                filtres["prix"]["$lte"] = prix_max
+
+        if en_stock == "true":
+            filtres["stock"] = {
+                "$gt": 0
+            }
+
+        # =================================================
+        # 6. PAGINATION ET RÉCUPÉRATION
+        # =================================================
+
+        collection = db["produits"]
+
+        debut = (page - 1) * limite
+
+        total = collection.count_documents(filtres)
+
+        if recherche:
+
+            projection = {
+                "score": {
+                    "$meta": "textScore"
+                }
+            }
+
+            produits = list(
+                collection.find(filtres, projection)
+                .sort([
+                    ("score", {"$meta": "textScore"}),
+                    (champ_tri, ordre),
+                    ("_id", 1)
+                ])
+                .skip(debut)
+                .limit(limite)
+            )
+
+        else:
+
+            produits = list(
+                collection.find(filtres)
+                .sort([
+                    (champ_tri, ordre),
+                    ("_id", 1)
+                ])
+                .skip(debut)
+                .limit(limite)
+            )
+
+        resultat = {
+            "produits": produits,
+            "total": total,
+            "page": page,
+            "limite": limite,
+            "pages": (total + limite - 1) // limite
+        }
+
+        return Response(
+            dumps(resultat),
+            mimetype="application/json"
+        ), 200
+
+    except ValueError as error:
+        return jsonify({
+            "erreur": str(error) or "Paramètre invalide"
+        }), 400
+
+    except PyMongoError:
+        return jsonify({
+            "erreur": "Erreur lors de la consultation des produits"
+        }), 500
+
+
+# =====================================================
+# 7. DÉTAIL D'UN PRODUIT
+# =====================================================
 
 @produits_bp.route("/api/produits/<string:produit_id>", methods=["GET"])
 def get_produit(produit_id):
 
-    # Vérifier que l'identifiant est un ObjectId valide
     if not ObjectId.is_valid(produit_id):
         return jsonify({
             "erreur": "Identifiant de produit invalide"
         }), 400
 
-    # Rechercher le produit dans MongoDB
-    produit = db["produits"].find_one({
-        "_id": ObjectId(produit_id),
-        "actif": True
-    })
+    try:
+        produit = db["produits"].find_one({
+            "_id": ObjectId(produit_id),
+            "actif": True
+        })
 
-    # Vérifier si le produit existe
-    if produit is None:
+        if produit is None:
+            return jsonify({
+                "erreur": "Produit introuvable"
+            }), 404
+
+        return Response(
+            dumps(produit),
+            mimetype="application/json"
+        ), 200
+
+    except PyMongoError:
         return jsonify({
-            "erreur": "Produit introuvable"
-        }), 404
+            "erreur": "Erreur lors de la consultation du produit"
+        }), 500
 
-    # Retourner le produit
-    return Response(
-        dumps(produit),
-        mimetype="application/json"
-    )
+
+# =====================================================
+# 8. LISTE DYNAMIQUE DES CATÉGORIES
+# =====================================================
+
+@produits_bp.route("/api/categories", methods=["GET"])
+def get_categories():
+
+    try:
+        categories = db["produits"].distinct(
+            "categorie",
+            {"actif": True}
+        )
+
+        return jsonify(sorted(categories)), 200
+
+    except PyMongoError:
+        return jsonify({
+            "erreur": "Impossible de récupérer les catégories"
+        }), 500
+
+
+# =====================================================
+# 9. LISTE DYNAMIQUE DES TAGS
+# =====================================================
+
+@produits_bp.route("/api/tags", methods=["GET"])
+def get_tags():
+
+    try:
+        tags = db["produits"].distinct(
+            "tags",
+            {"actif": True}
+        )
+
+        return jsonify(sorted(tags)), 200
+
+    except PyMongoError:
+        return jsonify({
+            "erreur": "Impossible de récupérer les tags"
+        }), 500

@@ -1,6 +1,21 @@
+# Python
 venv/
-.env
+.venv/
 __pycache__/
 *.py[cod]
-.pytest_cache/
+
+# Environnement
+.env
+scripts/.env
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Système
 .DS_Store
+Thumbs.db
